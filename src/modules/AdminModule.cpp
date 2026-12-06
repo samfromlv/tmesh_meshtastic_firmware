@@ -2,6 +2,7 @@
 #include "Channels.h"
 #include "CryptoEngine.h"
 #include "DisplayFormatters.h"
+#include "FeatureFlags.h"
 #include "HardwareRNG.h"
 #include "MeshService.h"
 #include "NodeDB.h"
@@ -142,6 +143,16 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         LOG_WARN("Drop admin payload with from=0 that did not arrive from a local client");
         return handled;
     }
+    tmesh_Envelope tmeshEnvelope = tmesh_Envelope_init_zero;
+    const bool isTmeshRequest =
+        r->which_payload_variant == 0 &&
+        pb_decode_from_bytes(mp.decoded.payload.bytes, mp.decoded.payload.size, &tmesh_Envelope_msg, &tmeshEnvelope) &&
+        tmeshEnvelope.which_payload == tmesh_Envelope_request_tag;
+    if (isTmeshRequest && mp.from != 0) {
+        LOG_WARN("Reject remote TMesh feature flags request");
+        myReply = allocErrorResponse(meshtastic_Routing_Error_NOT_AUTHORIZED, &mp);
+        return true;
+    }
 #ifdef ARCH_PORTDUINO
     // Simulator only: honor exit_simulator unconditionally for the local client (from==0).
     // The from==0 branch below now covers pki_encrypted local packets too, but is_managed
@@ -236,6 +247,52 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 
     LOG_INFO("Handle admin payload %i", r->which_payload_variant);
+
+    if (isTmeshRequest) {
+        const auto request = tmeshEnvelope.payload.request;
+        tmesh_Response response = tmesh_Response_init_zero;
+        switch (request.operation) {
+        case tmesh_Request_Operation_GET:
+            response.status = FeatureFlags::configAvailable() ? tmesh_Response_Status_OK : tmesh_Response_Status_STORAGE_ERROR;
+            break;
+        case tmesh_Request_Operation_SET:
+            if (!request.has_config) {
+                LOG_WARN("TMesh feature flags SET requires a config");
+                response.status = tmesh_Response_Status_INVALID_ARGUMENT;
+            } else {
+                response.status = FeatureFlags::setConfig(*nodeDB, &request.config);
+                if (response.status == tmesh_Response_Status_OK)
+                    hasDeferredTmeshConfig = false;
+            }
+            break;
+        case tmesh_Request_Operation_CLEAR:
+            response.status = FeatureFlags::setConfig(*nodeDB, nullptr);
+            if (response.status == tmesh_Response_Status_OK)
+                hasDeferredTmeshConfig = false;
+            break;
+        default:
+            LOG_WARN("Invalid TMesh feature flags request");
+            response.status = tmesh_Response_Status_INVALID_ARGUMENT;
+            break;
+        }
+        response.has_config = FeatureFlags::copyConfig(response.config);
+        tmeshEnvelope = tmesh_Envelope_init_zero;
+        tmeshEnvelope.which_payload = tmesh_Envelope_response_tag;
+        tmeshEnvelope.payload.response = response;
+        myReply = allocDataPacket();
+        if (myReply) {
+            myReply->decoded.payload.size = pb_encode_to_bytes(
+                myReply->decoded.payload.bytes, sizeof(myReply->decoded.payload.bytes), &tmesh_Envelope_msg, &tmeshEnvelope);
+            if (!myReply->decoded.payload.size) {
+                LOG_ERROR("Failed to encode TMesh feature flags response");
+                packetPool.release(myReply);
+                myReply = nullptr;
+            }
+        } else {
+            LOG_ERROR("Failed to allocate TMesh feature flags response");
+        }
+        return true;
+    }
 
     // all of the get and set messages, including those for other modules, flow through here first.
     // any message that changes state, we want to check the passkey for
@@ -493,6 +550,11 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         break;
     }
     case meshtastic_AdminMessage_commit_edit_settings_tag: {
+        if (!saveDeferredTmeshConfig()) {
+            editTransactionActivityMs = millis();
+            myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
+            break;
+        }
         disableBluetooth();
         LOG_INFO("Commit settings edit transaction");
         hasOpenEditTransaction = false;
@@ -1288,7 +1350,8 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
     // next PowerFSM transition. Everything else reboots, so take BLE down before the phone interferes.
     if (!hasOpenEditTransaction &&
         !IS_ONE_OF(c.which_payload_variant, meshtastic_ModuleConfig_mqtt_tag, meshtastic_ModuleConfig_serial_tag,
-                   meshtastic_ModuleConfig_statusmessage_tag, meshtastic_ModuleConfig_mesh_beacon_tag)) {
+                   meshtastic_ModuleConfig_statusmessage_tag, meshtastic_ModuleConfig_mesh_beacon_tag,
+                   meshtastic_ModuleConfig_detection_sensor_tag)) {
         disableBluetooth();
     }
 
@@ -1373,11 +1436,26 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
             moduleConfig.neighbor_info.update_interval = default_neighbor_info_broadcast_secs;
         }
         break;
-    case meshtastic_ModuleConfig_detection_sensor_tag:
+    case meshtastic_ModuleConfig_detection_sensor_tag: {
         LOG_INFO("Set module config: Detection Sensor");
+        const auto &sensor = c.payload_variant.detection_sensor;
+        if (!sensor.enabled && sensor.name[0] == '_' && sensor.name[1] == 't') {
+            tmesh_FeatureFlagsConfig flags = tmesh_FeatureFlagsConfig_init_zero;
+            FeatureFlags::parseLegacyName(sensor.name, sizeof(sensor.name), flags);
+            if (hasOpenEditTransaction) {
+                deferredTmeshConfig = flags;
+                hasDeferredTmeshConfig = true;
+            } else if (FeatureFlags::setConfig(*nodeDB, &flags) != tmesh_Response_Status_OK) {
+                sendWarningAndLog(meshtastic_ClientNotification_NotificationType_UNSET, "Unable to save TMesh feature flags");
+                return false;
+            }
+        }
+        if (!hasOpenEditTransaction)
+            disableBluetooth();
         moduleConfig.has_detection_sensor = true;
-        moduleConfig.detection_sensor = c.payload_variant.detection_sensor;
+        moduleConfig.detection_sensor = sensor;
         break;
+    }
     case meshtastic_ModuleConfig_ambient_lighting_tag:
         LOG_INFO("Set module config: Ambient Lighting");
         moduleConfig.has_ambient_lighting = true;
@@ -1861,6 +1939,18 @@ void AdminModule::reboot(int32_t seconds)
     rebootAtMsec = (seconds < 0) ? 0 : Time::timerEndsAtMillis(seconds * 1000);
 }
 
+bool AdminModule::saveDeferredTmeshConfig()
+{
+    if (!hasDeferredTmeshConfig)
+        return true;
+    if (FeatureFlags::setConfig(*nodeDB, &deferredTmeshConfig) != tmesh_Response_Status_OK) {
+        sendWarningAndLog(meshtastic_ClientNotification_NotificationType_UNSET, "Unable to save TMesh feature flags");
+        return false;
+    }
+    hasDeferredTmeshConfig = false;
+    return true;
+}
+
 // Without this, a commit that never arrives leaves the transaction open forever and every later
 // config write from any client is applied, acknowledged, and then never saved.
 void AdminModule::expireStaleEditTransaction()
@@ -1868,6 +1958,10 @@ void AdminModule::expireStaleEditTransaction()
     if (!hasOpenEditTransaction || Throttle::isWithinTimespanMs(editTransactionActivityMs, EDIT_TRANSACTION_IDLE_MS))
         return;
 
+    if (!saveDeferredTmeshConfig()) {
+        editTransactionActivityMs = millis();
+        return;
+    }
     LOG_WARN("Edit transaction abandoned for %us; committing what it applied", EDIT_TRANSACTION_IDLE_MS / 1000);
     hasOpenEditTransaction = false;
     int segments = deferredEditSegments;

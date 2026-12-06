@@ -1,6 +1,7 @@
 #include "ReliableRouter.h"
 #include "AckProof.h"
 #include "Default.h"
+#include "FeatureFlags.h"
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "UptimeClock.h"
@@ -26,6 +27,12 @@ static bool isLoRaTransport(meshtastic_MeshPacket_TransportMechanism t)
  */
 ErrorCode ReliableRouter::send(meshtastic_MeshPacket *p)
 {
+    const auto forceNextHop = FeatureFlags::forceNextHopConfig();
+    if (p->next_hop == NO_NEXT_HOP_PREFERENCE && forceNextHop.mode != FeatureFlags::ForceNextHopMode::FORCE_NEXT_HOP_DISABLED) {
+
+        p->next_hop = forceNextHop.relay;
+        LOG_DEBUG("RRSend - Forcing next hop to 0x%x due to feature flags", p->next_hop);
+    }
     if (isBlockedEventCoordinatePacket(p)) {
         LOG_DEBUG("Suppress reliable coordinate send on event (everyone) channel");
         packetPool.release(p);

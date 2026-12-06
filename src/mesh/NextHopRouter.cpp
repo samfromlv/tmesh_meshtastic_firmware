@@ -1,5 +1,6 @@
 #include "NextHopRouter.h"
 #include "Default.h"
+#include "FeatureFlags.h"
 #include "MeshTypes.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
@@ -41,13 +42,13 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
         (p->next_hop != NO_NEXT_HOP_PREFERENCE && p->next_hop != nodeDB->getLastByteOfNodeNum(getNodeNum())))
         return false;
 
-    // LOCAL_ONLY and KNOWN_ONLY gate on identity, and the only opaque frame carrying its parties in
-    // the header is a PKI-shaped unicast: relay one just when a party is known, which is the rule
-    // RoutingModule applied before opaque frames stopped reaching modules.
-    if (IS_ONE_OF(mode, meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY,
-                  meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY) &&
-        !(p->channel == 0 && !isBroadcast(p->to) &&
-          (nodeInfoLiteHasUser(nodeDB->getMeshNode(p->from)) || nodeInfoLiteHasUser(nodeDB->getMeshNode(p->to)))))
+    // Only PKI-shaped unicasts expose parties for identity-based opaque relay decisions.
+    const bool pkiUnicast = p->channel == 0 && !isBroadcast(p->to);
+    if (mode == meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY &&
+        !(pkiUnicast && (nodeInfoLiteHasUser(nodeDB->getMeshNode(p->from)) || nodeInfoLiteHasUser(nodeDB->getMeshNode(p->to)))))
+        return false;
+    if (mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY &&
+        !nodeInfoLiteIsFavorite(nodeDB->getMeshNode(p->from)))
         return false;
 
     // Dedup opaque relays. Opaque frames deliberately never enter PacketHistory (so unauthenticated
@@ -65,11 +66,20 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
     meshtastic_MeshPacket *relay = packetPool.allocCopy(*p);
     if (!relay)
         return false;
-    relay->hop_limit--;
+    if (shouldDecrementHopLimit(p))
+        relay->hop_limit--;
 #if USERPREFS_EVENT_MODE
     capEventRelayHops(relay);
 #endif
     relay->relay_node = nodeDB->getLastByteOfNodeNum(getNodeNum());
+    if (relay->next_hop == NO_NEXT_HOP_PREFERENCE) {
+        const auto forceNextHop = FeatureFlags::forceNextHopConfig();
+        if (forceNextHop.mode == FeatureFlags::ForceNextHopMode::LOCAL_AND_RELAYED_PACKETS_WITH_FLOODING_FALLBACK ||
+            forceNextHop.mode == FeatureFlags::ForceNextHopMode::ALL_PACKETS_WITHOUT_FORCED_FLOODING_FALLBACK) {
+            relay->next_hop = forceNextHop.relay;
+            LOG_DEBUG("NHR opaque relay - Forcing next hop to 0x%x due to feature flags", relay->next_hop);
+        }
+    }
     // The interface declines some packets (NODENUM_BROADCAST_NO_LORA) with ERRNO_SHOULD_RELEASE,
     // which leaves the copy ours to free. Dropping it here would leak a pool slot per opaque frame.
     ErrorCode res = Router::send(relay);
@@ -268,7 +278,9 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
     // Allow rebroadcast if hop_limit > 0 OR if we're exhausting hops (which sets hop_limit = 0 but still needs one relay)
     if (!isToUs(p) && !isFromUs(p) && (p->hop_limit > 0 || exhaustHops)) {
         if (p->id != 0) {
-            if (isRebroadcaster()) {
+            if (isRebroadcaster() &&
+                (config.device.rebroadcast_mode != meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY ||
+                 (nodeDB->getMeshNode(p->from) != nullptr && nodeInfoLiteIsFavorite(nodeDB->getMeshNode(p->from))))) {
                 // NOTE: this is a self-identity match (is the addressed next_hop OUR last byte?), so it
                 // cannot be hardened with resolveLastByte() - a remote node that legitimately shares our
                 // last byte will also match here and rebroadcast. That residual collision needs a wider
@@ -295,8 +307,19 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                     capEventRelayHops(tosend);
 #endif
 
-                    ErrorCode res =
-                        (p->next_hop == NO_NEXT_HOP_PREFERENCE) ? FloodingRouter::send(tosend) : NextHopRouter::send(tosend);
+                    ErrorCode res;
+                    if (p->next_hop == NO_NEXT_HOP_PREFERENCE) {
+                        const auto forceNextHop = FeatureFlags::forceNextHopConfig();
+                        if (forceNextHop.mode ==
+                                FeatureFlags::ForceNextHopMode::LOCAL_AND_RELAYED_PACKETS_WITH_FLOODING_FALLBACK ||
+                            forceNextHop.mode == FeatureFlags::ForceNextHopMode::ALL_PACKETS_WITHOUT_FORCED_FLOODING_FALLBACK) {
+                            tosend->next_hop = forceNextHop.relay;
+                            LOG_DEBUG("NHR rebroadcast - Forcing next hop to 0x%x due to feature flags", tosend->next_hop);
+                        }
+                        res = FloodingRouter::send(tosend);
+                    } else {
+                        res = NextHopRouter::send(tosend);
+                    }
                     if (res == ERRNO_SHOULD_RELEASE)
                         packetPool.release(tosend);
                     // Duplicates arrive encrypted; keep the portnum, but only for a copy the queue took
@@ -548,6 +571,13 @@ int32_t NextHopRouter::doRetransmissions()
 #endif
                     }
                 } else {
+                    const auto forceNextHopMode = FeatureFlags::forceNextHopMode();
+                    if (p.packet->next_hop != NO_NEXT_HOP_PREFERENCE && p.numRetransmissions == 1 &&
+                        (forceNextHopMode == FeatureFlags::ForceNextHopMode::LOCAL_PACKETS_WITH_FLOODING_FALLBACK ||
+                         forceNextHopMode == FeatureFlags::ForceNextHopMode::LOCAL_AND_RELAYED_PACKETS_WITH_FLOODING_FALLBACK)) {
+                        LOG_DEBUG("Feature flags: resetting next hop to no pref for last retransmission");
+                        p.packet->next_hop = NO_NEXT_HOP_PREFERENCE;
+                    }
                     // Note: we call the superclass version because we don't want to have our version of send() add a new
                     // retransmission record
                     if (auto *copy = packetPool.allocCopy(*p.packet)) {

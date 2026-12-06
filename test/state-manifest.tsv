@@ -86,3 +86,4 @@ test_traffic_management	writes=config.proto,module.proto,device.proto,channels.p
 test_transmit_history	writes=transmit_history.dat	persistence round-trip: what it asserts is that retransmission state survives a save/load
 test_transparent_mode	writes=config.proto,module.proto,device.proto,channels.proto,nodes.proto,warm.dat	the ingress harness builds a NodeDB (isToUs needs nodeDB->getNodeNum()), whose constructor persists a default set when the prefs directory is empty; the warm store checkpoints warm.dat
 test_warm_store	writes=warm.dat	persistence round-trip of the warm-tier snapshot, which is the tier's whole contract
+test_tmesh_feature_flags	writes=tmesh-flags.proto,channels.proto,config.proto,device.proto,module.proto,nodes.proto	Initializes NodeDB and exercises persistence and reload of the TMesh feature-flags store.
