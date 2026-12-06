@@ -103,6 +103,7 @@ while IFS=$'\t' read -r PLATFORM ENV <&3; do
   fi
 
   if [ "$PLATFORM" != "$currentPlatform" ]; then
+
     #echo "Entering platform $PLATFORM, purging espressif32 platform/framework packages..."
     #rm -rf ~/.platformio/platforms/espressif32
     #rm -rf ~/.platformio/packages/framework-arduinoespressif32*
@@ -113,6 +114,12 @@ while IFS=$'\t' read -r PLATFORM ENV <&3; do
     echo "Skipping build for $ENV, just collecting files..."
   else
     echo "Running build for $ENV..."
+#if target is m5stack-core with should clean
+    if [ "$ENV" = "m5stack-core" ]; then
+      echo "Cleaning up m5stack-core platform..."
+      rm -rf ~/.platformio/platforms/espressif32
+      rm -rf ~/.platformio/packages/framework-arduinoespressif32*
+    fi
     platformio run -e "$ENV"
   fi
 
