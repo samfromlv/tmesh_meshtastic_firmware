@@ -24,7 +24,6 @@
 //
 // The harness builds real PKI frames, so the suite runs only where PKI is compiled in.
 
-
 #include "MeshTypes.h" // BEFORE TestUtil.h
 #include "TestUtil.h"
 #include <unity.h>
